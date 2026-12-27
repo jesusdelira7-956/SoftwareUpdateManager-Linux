@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import urllib.error
@@ -750,38 +751,65 @@ def run_system_cleanup(
 ) -> tuple[bool, str]:
     """Prune unused Flatpak runtimes, disabled Snaps, package caches, uv cache, and old journal logs."""
     steps_done: list[str] = []
+
+    # 1. Unprivileged user-level cleanup
     if shutil.which("flatpak"):
         run_command(["flatpak", "uninstall", "--unused", "-y"], privileged=False, mode=mode, timeout=180, stream_cb=stream_cb)
         steps_done.append("Flatpak unused runtimes")
-
-    if shutil.which("snap"):
-        rc_s, out_s = run_command(["snap", "list", "--all"], privileged=False, mode=mode, timeout=30)
-        if rc_s == 0:
-            for line in out_s.splitlines()[1:]:
-                cols = line.split()
-                if len(cols) >= 6 and "disabled" in cols:
-                    run_command(["snap", "remove", cols[0], f"--revision={cols[2]}"], privileged=True, mode=mode, timeout=120, stream_cb=stream_cb)
-            steps_done.append("Snap disabled revisions")
-
-    pm = detect_system_package_manager()
-    if pm == "apt":
-        ok, _ = wait_for_apt_locks(timeout_seconds=30, log_cb=stream_cb)
-        if ok:
-            run_command(["apt", "autoremove", "-y"], privileged=True, mode=mode, timeout=180, stream_cb=stream_cb)
-            run_command(["apt", "clean"], privileged=True, mode=mode, timeout=60, stream_cb=stream_cb)
-            steps_done.append("APT autoremove/clean")
-    elif pm == "dnf":
-        dnf_bin = shutil.which("dnf5") or "dnf"
-        run_command([dnf_bin, "autoremove", "-y"], privileged=True, mode=mode, timeout=180, stream_cb=stream_cb)
-        steps_done.append("DNF autoremove")
 
     uv_bin = _find_binary("uv")
     if uv_bin:
         run_command([uv_bin, "cache", "prune"], privileged=False, mode=mode, timeout=60, stream_cb=stream_cb)
         steps_done.append("uv cache")
 
+    # 2. Batch all privileged cleanup steps into ONE pkexec/sudo invocation
+    priv_cmds: list[str] = []
+
+    if shutil.which("snap"):
+        rc_s, out_s = run_command(["snap", "list", "--all"], privileged=False, mode=mode, timeout=30)
+        if rc_s == 0:
+            disabled_snaps = 0
+            for line in out_s.splitlines()[1:]:
+                cols = line.split()
+                if len(cols) >= 6 and "disabled" in cols:
+                    pkg_q = shlex.quote(cols[0])
+                    rev_q = shlex.quote(cols[2])
+                    priv_cmds.append(f"snap remove {pkg_q} --revision={rev_q}")
+                    disabled_snaps += 1
+            if disabled_snaps:
+                steps_done.append(f"Snap disabled revisions ({disabled_snaps})")
+
+    pm = detect_system_package_manager()
+    if pm == "apt":
+        ok, _ = wait_for_apt_locks(timeout_seconds=30, log_cb=stream_cb)
+        if ok:
+            priv_cmds.append("apt autoremove -y && apt clean")
+            steps_done.append("APT autoremove/clean")
+    elif pm == "dnf":
+        dnf_bin = "dnf5" if shutil.which("dnf5") else "dnf"
+        priv_cmds.append(f"{dnf_bin} autoremove -y && {dnf_bin} clean all")
+        steps_done.append("DNF autoremove/clean")
+    elif pm == "pacman":
+        if shutil.which("paccache"):
+            priv_cmds.append("paccache -r")
+        else:
+            priv_cmds.append("pacman -Sc --noconfirm")
+        steps_done.append("Pacman cache")
+    elif pm == "zypper":
+        priv_cmds.append("zypper --non-interactive clean --all")
+        steps_done.append("Zypper clean")
+
     if shutil.which("journalctl"):
-        run_command(["journalctl", "--vacuum-size=200M"], privileged=True, mode=mode, timeout=60, stream_cb=stream_cb)
+        priv_cmds.append("journalctl --vacuum-size=200M")
         steps_done.append("journalctl (200M)")
+
+    if priv_cmds:
+        run_command(
+            ["sh", "-c", " ; ".join(priv_cmds)],
+            privileged=True,
+            mode=mode,
+            timeout=300,
+            stream_cb=stream_cb,
+        )
 
     return True, f"System cleanup completed: {', '.join(steps_done) or 'nothing to prune'}."
