@@ -2,6 +2,12 @@
 
 All notable changes to **Linux / Zorin Software Update Manager & Intrusion Shield** will be documented in this file.
 
+## [1.3.1] - 2026-12-26 — Authoritative On-Disk Version Marker Parity
+
+### Fixed
+- **Newest-Mtime Marker Selection (`core/appimage_engine.py`):** `_read_on_disk_marker()` now compares all matching local/parent markers by modification time (`st_mtime`) so newer `.version_core` / `.version_ide` markers always override older stale `.antigravity_*_version` files.
+- **Directory & Marker Alignment (`providers.json`, `core/appimage_engine.py`):** Added `.version_obsidian` and `.etag_anythingllm` marker support, filtered AppImage pattern matches by host CPU architecture, and prioritized directories containing active version markers over drive-root symlinks.
+
 ## [1.3.0] - 2026-12-26 — Terminal/GUI Parity & 2026 AI/Linux Advancements
 
 ### Added & Fixed

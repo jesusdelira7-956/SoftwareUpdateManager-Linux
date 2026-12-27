@@ -178,8 +178,9 @@ def _asset_matches_arch(url_or_name: str) -> bool:
 
 
 def _read_on_disk_marker(install_dir: Path, filenames: list[str], check_parent: bool = True) -> str:
-    """Read the first non-empty version/etag marker from install_dir (or its parent)."""
+    """Read the newest non-empty version/etag marker from install_dir (or its parent)."""
     dirs = [install_dir, install_dir.parent] if check_parent else [install_dir]
+    candidates: list[tuple[float, str]] = []
     for d in dirs:
         for fname in filenames:
             if not fname:
@@ -189,47 +190,72 @@ def _read_on_disk_marker(install_dir: Path, filenames: list[str], check_parent: 
                 try:
                     val = p.read_text(encoding="utf-8", errors="ignore").strip()
                     if val:
-                        return val
+                        candidates.append((p.stat().st_mtime, val))
                 except OSError:
                     pass
-    return ""
+    if not candidates:
+        return ""
+    candidates.sort(key=lambda pair: pair[0], reverse=True)
+    return candidates[0][1]
 
 
 def _write_on_disk_marker(install_dir: Path, filenames: list[str], value: str) -> None:
-    """Write version/etag marker to install_dir (and update parent marker if it already exists)."""
-    if not filenames or not value:
+    """Write version/etag marker to install_dir (and update any existing local/parent markers)."""
+    clean_names = [f for f in filenames if f]
+    if not clean_names or not value:
         return
-    primary = install_dir / filenames[0]
     try:
-        primary.write_text(value + "\n", encoding="utf-8")
+        (install_dir / clean_names[0]).write_text(value + "\n", encoding="utf-8")
     except OSError:
         pass
-    for fname in filenames:
-        parent_p = install_dir.parent / fname
-        if parent_p.is_file():
-            try:
-                parent_p.write_text(value + "\n", encoding="utf-8")
-            except OSError:
-                pass
+    for fname in clean_names:
+        for d in (install_dir, install_dir.parent):
+            p = d / fname
+            if p.is_file():
+                try:
+                    p.write_text(value + "\n", encoding="utf-8")
+                except OSError:
+                    pass
 
 
 def _find_installed_app_dir(provider: dict[str, Any], candidate_dirs: list[Path]) -> Path | None:
-    """Locate an existing installation directory for a standalone provider."""
+    """Locate the authoritative installation directory for a standalone provider."""
     pattern = provider.get("filename_pattern", "")
     binary_checks = list(provider.get("binary_checks") or [])
     if provider.get("binary_check"):
         binary_checks.append(provider["binary_check"])
+    default_subdir = provider.get("default_subdir", "").lower()
 
+    marker_names = list(provider.get("version_files") or []) + list(provider.get("etag_files") or [])
+    for k in ("version_file", "etag_file"):
+        if provider.get(k):
+            marker_names.append(provider[k])
+
+    matches: list[tuple[int, Path]] = []
     for folder in candidate_dirs:
         try:
-            for bcheck in binary_checks:
-                if (folder / bcheck).is_file():
-                    return folder
-            if pattern and any(folder.glob(pattern)):
-                return folder
+            matched = any((folder / bcheck).is_file() for bcheck in binary_checks)
+            if not matched and pattern:
+                for f in folder.glob(pattern):
+                    if f.suffix.lower() == ".appimage" and not _asset_matches_arch(f.name):
+                        continue
+                    matched = True
+                    break
+            if not matched:
+                continue
+            score = 0
+            if any((folder / m).is_file() for m in marker_names if m):
+                score += 2
+            if default_subdir and folder.name.lower() == default_subdir:
+                score += 1
+            matches.append((score, folder))
         except OSError:
             continue
-    return None
+
+    if not matches:
+        return None
+    matches.sort(key=lambda item: item[0], reverse=True)
+    return matches[0][1]
 
 
 def _check_docker_desktop(provider: dict[str, Any]) -> UpdateItem | None:
@@ -447,7 +473,9 @@ def scan_standalone_updates(config: dict[str, Any]) -> list[UpdateItem]:
                     zsync_url = dl
             if not tag or not asset_url:
                 continue
-            v_files = [provider.get("version_file", "")]
+            v_files = list(provider.get("version_files") or [])
+            if provider.get("version_file"):
+                v_files.append(provider["version_file"])
             disk_ver = _read_on_disk_marker(install_dir, v_files, check_parent=False)
             cached_tag = disk_ver or cache.get(pid, {}).get("tag", "")
             if cached_tag.lstrip("v") == tag.lstrip("v") or _on_disk_matches_tag(install_dir, tag, provider.get("filename_pattern", "")):
@@ -587,8 +615,10 @@ def scan_standalone_updates(config: dict[str, Any]) -> list[UpdateItem]:
             etag = headers.get("etag", "")
             if not etag:
                 continue
-            etag_file = provider.get("etag_file", "")
-            disk_etag = _read_on_disk_marker(install_dir, [etag_file], check_parent=False) if etag_file else ""
+            etag_files = list(provider.get("etag_files") or [])
+            if provider.get("etag_file"):
+                etag_files.append(provider["etag_file"])
+            disk_etag = _read_on_disk_marker(install_dir, etag_files, check_parent=False) if etag_files else ""
             cached_etag = disk_etag or cache.get(pid, {}).get("etag", "")
             if cached_etag.strip('"') == etag.strip('"'):
                 continue  # Smart cache hit
@@ -766,10 +796,18 @@ def apply_standalone_update(
             "sha256": sha,
         }
         save_version_cache(cache)
-        if strategy == "github_release" and provider.get("version_file"):
-            _write_on_disk_marker(install_dir, [provider["version_file"]], token)
-        elif strategy == "http_etag" and provider.get("etag_file"):
-            _write_on_disk_marker(install_dir, [provider["etag_file"]], token)
+        if strategy == "github_release":
+            v_files = list(provider.get("version_files") or [])
+            if provider.get("version_file"):
+                v_files.append(provider["version_file"])
+            if v_files:
+                _write_on_disk_marker(install_dir, v_files, token)
+        elif strategy == "http_etag":
+            etag_files = list(provider.get("etag_files") or [])
+            if provider.get("etag_file"):
+                etag_files.append(provider["etag_file"])
+            if etag_files:
+                _write_on_disk_marker(install_dir, etag_files, token)
         return True, f"{provider['name']} updated cleanly in {install_dir}."
 
     if strategy == "git_pull":

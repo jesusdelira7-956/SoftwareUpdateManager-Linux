@@ -11,7 +11,7 @@
       "asset_regex": "browser_download_url.*AppImage\"$",
       "filename_pattern": "Obsidian*.AppImage",
       "target_symlink": "Obsidian.AppImage",
-      "version_file": ".obsidian_version",
+      "version_files": [".version_obsidian", ".obsidian_version"],
       "default_subdir": "Applications"
     },
     {
@@ -43,7 +43,7 @@
       "url": "https://cdn.anythingllm.com/latest/AnythingLLMDesktop.AppImage",
       "filename_pattern": "AnythingLLMDesktop.AppImage",
       "target_symlink": "AnythingLLMDesktop.AppImage",
-      "etag_file": ".anythingllm_etag",
+      "etag_files": [".etag_anythingllm", ".anythingllm_etag"],
       "default_subdir": "Applications"
     },
     {
