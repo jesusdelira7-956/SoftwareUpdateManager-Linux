@@ -8,10 +8,12 @@ from __future__ import annotations
 
 import json
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from core.config_manager import APP_VERSION, load_config
+from core.config_manager import APP_VERSION, LOG_DIR, load_config
+from core.model_auditor import audit_local_models
 from core.network_auditor import audit_listening_ports, get_ufw_status
 from core.scanner import scan_all_updates
 from core.security_auditor import sanitize_for_ai
@@ -41,7 +43,30 @@ TOOLS_MANIFEST = [
         "description": "Return configured custom application directories and update source toggles.",
         "inputSchema": {"type": "object", "properties": {}, "required": []},
     },
+    {
+        "name": "audit_local_models",
+        "description": "Read-only security audit of downloaded AI models (GGUF, Safetensors, Pickle, configs).",
+        "inputSchema": {"type": "object", "properties": {}, "required": []},
+    },
 ]
+
+MCP_AUDIT_LOG = LOG_DIR / "mcp_audit.jsonl"
+
+
+def _log_mcp_call(tool_name: str, tier: int, status: str) -> None:
+    """Append-only JSONL audit trail for all MCP tool calls."""
+    try:
+        MCP_AUDIT_LOG.parent.mkdir(parents=True, exist_ok=True)
+        entry = {
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "tool": tool_name,
+            "tier": tier,
+            "status": status,
+        }
+        with open(MCP_AUDIT_LOG, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry) + "\n")
+    except OSError:
+        pass
 
 
 def _load_active_tier() -> int:
@@ -57,16 +82,20 @@ def _load_active_tier() -> int:
 def _handle_tool_call(name: str, _args: dict[str, Any]) -> str:
     tier = _load_active_tier()
     if tier <= 0:
+        _log_mcp_call(name, tier, "DENY_TIER0")
         return json.dumps({"error": "Agent Bridge is disabled (Tier 0: Air-Gapped)."})
 
     if name == "get_system_specs":
+        _log_mcp_call(name, tier, "ALLOW")
         return sanitize_for_ai(json.dumps(collect_system_specs(), indent=2))
 
     if name == "scan_pending_updates":
+        _log_mcp_call(name, tier, "ALLOW")
         items = scan_all_updates(load_config())
         return sanitize_for_ai(json.dumps([i.to_dict() for i in items], indent=2), max_length=12000)
 
     if name == "audit_network_ports":
+        _log_mcp_call(name, tier, "ALLOW")
         payload = {
             "ufw_status": get_ufw_status(),
             "listening_ports": audit_listening_ports(),
@@ -74,8 +103,14 @@ def _handle_tool_call(name: str, _args: dict[str, Any]) -> str:
         return sanitize_for_ai(json.dumps(payload, indent=2), max_length=12000)
 
     if name == "get_storage_config":
+        _log_mcp_call(name, tier, "ALLOW")
         return sanitize_for_ai(json.dumps(load_config(), indent=2))
 
+    if name == "audit_local_models":
+        _log_mcp_call(name, tier, "ALLOW")
+        return sanitize_for_ai(json.dumps(audit_local_models(), indent=2), max_length=12000)
+
+    _log_mcp_call(name, tier, "UNKNOWN_TOOL")
     return json.dumps({"error": f"Unknown tool: {name}"})
 
 

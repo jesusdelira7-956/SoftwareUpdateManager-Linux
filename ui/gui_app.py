@@ -28,7 +28,7 @@ from core.config_manager import (
     save_config,
 )
 from core.network_auditor import audit_listening_ports, block_port_with_ufw, detect_firewall_tool, get_ufw_status
-from core.package_engine import UpdateItem, refresh_system_cache
+from core.package_engine import UpdateItem, refresh_system_cache, run_system_cleanup
 from core.privilege_helper import copy_to_clipboard, detect_system_package_manager, send_notification
 from core.rollback_manager import create_pre_update_snapshot, detect_snapshot_tool
 from core.scanner import apply_update_item, scan_all_updates
@@ -341,6 +341,11 @@ class LinuxUpdateManagerGUI(tk.Tk):
             bg="#8e44ad", fg="#ffffff", relief=tk.FLAT, padx=12, pady=6, font=("Sans", 9),
         ).pack(side=tk.RIGHT)
 
+        tk.Button(
+            toolbar, text="System Cleanup", command=self._on_system_cleanup,
+            bg="#475569", fg="#ffffff", relief=tk.FLAT, padx=12, pady=6, font=("Sans", 9),
+        ).pack(side=tk.RIGHT, padx=(0, 8))
+
         paned = self._make_paned_window(self.tab_updater, orient=tk.VERTICAL)
         paned.pack(fill=tk.BOTH, expand=True, padx=8, pady=(0, 8))
 
@@ -422,6 +427,28 @@ class LinuxUpdateManagerGUI(tk.Tk):
             finally:
                 self.is_busy = False
                 self.after(400, self._on_scan_updates)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_system_cleanup(self) -> None:
+        if self.is_busy:
+            return
+        if not messagebox.askyesno(
+            "System Cleanup",
+            "Prune unused Flatpak runtimes, disabled Snaps, package caches, uv cache, and old journal logs?",
+        ):
+            return
+        self.is_busy = True
+        self._set_status("Running system cleanup...")
+        self._log("\n--- Running System Cleanup ---")
+
+        def _worker() -> None:
+            try:
+                ok, msg = run_system_cleanup(mode="gui", stream_cb=self._log)
+                self._log(msg)
+                self._set_status("Cleanup complete" if ok else "Cleanup finished with warnings")
+            finally:
+                self.is_busy = False
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -556,6 +583,11 @@ class LinuxUpdateManagerGUI(tk.Tk):
         tk.Button(
             bar, text=f"Block Selected Port ({fw_name})", command=self._on_block_port,
             bg=DANGER, fg="#ffffff", relief=tk.FLAT, padx=12, pady=6, font=("Sans", 9, "bold"),
+        ).pack(side=tk.LEFT, padx=(0, 8))
+
+        tk.Button(
+            bar, text="Audit AI Models", command=self._on_audit_models,
+            bg="#0f766e", fg="#ffffff", relief=tk.FLAT, padx=12, pady=6, font=("Sans", 9, "bold"),
         ).pack(side=tk.LEFT)
 
         self.ufw_label = tk.Label(bar, text=f"Firewall: {get_ufw_status()}", bg=CARD_BG, fg=TEXT_MUTED)
@@ -584,6 +616,38 @@ class LinuxUpdateManagerGUI(tk.Tk):
                 "", tk.END,
                 values=(p["port"], p["bind_address"], p["process"], p["service_hint"], p["exposure_label"]),
             )
+
+    def _on_audit_models(self) -> None:
+        self._set_status("Auditing downloaded AI models...")
+
+        def _worker() -> None:
+            from core.model_auditor import audit_local_models
+            res = audit_local_models()
+            c = res["counts"]
+            findings = res["findings"]
+            summary = (
+                f"Scanned GGUF={c['gguf']}, Safetensors={c['safetensors']}, "
+                f"Pickle={c['pickle']}, Configs={c['configs']}\n"
+                f"Sigstore model-signing CLI: {'installed' if res['sigstore_model_signing_installed'] else 'not installed'}\n\n"
+            )
+            if not findings:
+                summary += "[PASS] Zero model-borne security issues detected."
+            else:
+                summary += "\n".join(
+                    f"[{f['severity']}] ({f['category']}) {f['target']}\n  {f['detail']}"
+                    for f in findings[:15]
+                )
+
+            def _show() -> None:
+                self._set_status(f"Model audit: {len(findings)} finding(s)")
+                if findings:
+                    messagebox.showwarning("AI Model Security Audit", summary)
+                else:
+                    messagebox.showinfo("AI Model Security Audit", summary)
+
+            self.after(0, _show)
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _on_block_port(self) -> None:
         sel = self.net_tree.selection()

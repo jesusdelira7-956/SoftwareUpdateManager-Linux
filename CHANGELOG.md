@@ -2,6 +2,23 @@
 
 All notable changes to **Linux / Zorin Software Update Manager & Intrusion Shield** will be documented in this file.
 
+## [1.3.0] - 2026-12-26 — Terminal/GUI Parity & 2026 AI/Linux Advancements
+
+### Added & Fixed
+- **Architecture Filtering & On-Disk Sync Parity (`core/appimage_engine.py`, `providers.json`, `update_manager.py`):**
+  - Added `_asset_matches_arch()` so GitHub Release AppImages (e.g., Obsidian) strictly match `x86_64` vs `arm64`.
+  - Reads on-disk version markers (`.obsidian_version`, `.anythingllm_etag`, `.version_telegram`, `.version_core`, `.version_ide`, `resources/app/product.json`, and `balenaEtcher-linux-x64-*` folder names) before `version_cache.json` and writes both back on update.
+  - Added timestamped `.tar.gz` safety backups before extracting Antigravity updates and normalized user `PATH` (`~/.local/bin`, `~/.bun/bin`, `~/.cargo/bin`, `~/.local/share/pnpm`) on GUI startup.
+- **Terminal `v2.4` Feature Parity (`core/package_engine.py`, `ui/gui_app.py`, `ui/cli_app.py`):**
+  - Added **Open WebUI** detection & update via `uv tool upgrade` / `pip`.
+  - Added **GPU VRAM Conflict Guard** before restarting `ollama.service` when `lemond.service`, `vllm`, or `llama-server` is active.
+  - Added **1-Click System Cleanup** (`--cleanup` CLI flag, Interactive CLI `[10]`, GUI **System Cleanup** button) pruning unused Flatpaks, disabled Snaps, APT/DNF caches, `uv` cache, and `journalctl` logs.
+- **2026 AI & Linux Advancements (100% Python Stdlib):**
+  - **Hardware & UEFI Firmware Updates (`fwupd` / LVFS):** `scan_fwupd_updates()` + `fwupdmgr update -y` integration.
+  - **Built-In AI Model Weight Security Auditor (`core/model_auditor.py`):** Read-only static inspection of GGUF/Ollama blobs, Safetensors bounds, Pickle opcodes (`pickletools.genops()`), and HuggingFace `config.json` `auto_map` / SSTI (`--audit-models`, GUI **Audit AI Models** button, MCP `audit_local_models` tool).
+  - **AppImage `zsync` Binary Delta Updates:** Uses `zsync`/`zsync2` when `.zsync` assets exist, with automatic full-download fallback.
+  - **MCP Audit Logging (`agent_bridge.py`):** Appends UTC JSONL records to `~/.local/state/software-update-manager/logs/mcp_audit.jsonl`.
+
 ## [1.2.1] - 2026-11-27 — Tarball Extraction, Git Repo Strict Matching & Dual-Boot NTFS Alignment
 
 ### Fixed

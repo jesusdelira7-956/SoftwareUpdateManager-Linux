@@ -19,7 +19,7 @@ from core.config_manager import (
     save_config,
 )
 from core.network_auditor import audit_listening_ports, block_port_with_ufw, detect_firewall_tool, get_ufw_status
-from core.package_engine import UpdateItem, refresh_system_cache
+from core.package_engine import UpdateItem, refresh_system_cache, run_system_cleanup
 from core.privilege_helper import detect_system_package_manager, send_notification
 from core.rollback_manager import create_pre_update_snapshot, detect_snapshot_tool
 from core.scanner import apply_update_item, scan_all_updates
@@ -234,6 +234,8 @@ def run_interactive_cli(launch_gui_cb=None) -> int:
             print("  [7] Switch to Desktop GUI Mode")
         print("  [8] Help & User Guide")
         print("  [9] Support Development (☕ Buy Me A Coffee)")
+        print("  [10] System Cleanup (Prune Unused Runtimes & Caches)")
+        print("  [11] Audit Downloaded AI Models (GGUF / Safetensors / Pickle)")
         print("  [0] Exit")
 
         choice = input("\nSelect an option: ").strip()
@@ -281,5 +283,19 @@ def run_interactive_cli(launch_gui_cb=None) -> int:
                 print("  (Opening link in your default web browser...)\n")
             except Exception:
                 pass
+        elif choice == "10":
+            ok, msg = run_system_cleanup(mode="cli", stream_cb=print)
+            print(f"{GREEN if ok else YELLOW}{msg}{NC}\n")
+        elif choice == "11":
+            from core.model_auditor import audit_local_models
+            res = audit_local_models()
+            c = res["counts"]
+            print(f"\n{BOLD}AI Model Security Audit{NC} — GGUF: {c['gguf']} | Safetensors: {c['safetensors']} | Pickle: {c['pickle']} | Configs: {c['configs']}")
+            if not res["findings"]:
+                print(f"{GREEN}  [PASS] Zero model security issues detected.{NC}\n")
+            else:
+                for f in res["findings"]:
+                    print(f"  [{f['severity']}] ({f['category']}) {f['target']} -> {f['detail']}")
+                print("")
         else:
             print(f"{YELLOW}Invalid option. Please choose from the menu.{NC}\n")

@@ -2,7 +2,7 @@
 
 <img src="assets/circle_logo_large.png" alt="Software Update Manager — Jesse In The Lab" width="140" />
 
-# 🛡️ Universal Linux Software Update Manager & Intrusion Shield (v1.2.1)
+# 🛡️ Universal Linux Software Update Manager & Intrusion Shield (v1.3.0)
 
 **Universal Multi-Distro Updates (APT • DNF • Pacman • Zypper • Flatpak • Snap • AppImage • Ollama • Git AI Repos) • `0.0.0.0` LAN Intrusion Shield (UFW & firewalld) • Zero-Port 4-Tier AI MCP Bridge**
 
@@ -27,7 +27,7 @@
 A portable, universal desktop application and CLI for **all major Linux distributions — Zorin OS, Ubuntu, Debian, Linux Mint, Pop!_OS, Fedora, RHEL, Nobara, Arch Linux, Manjaro, EndeavourOS, and openSUSE (Tumbleweed & Leap)** — built with **100% Python Standard Library (zero third-party `pip` runtime dependencies)**. It audits hardware specifications, scans installed software across **APT, DNF/DNF5, Pacman, Zypper, Flatpak, Snap, Dev SDKs, and AppImages**, updates packages safely, enforces a **Pre-Update Security & Trust Gate**, defends against LAN probes with **UFW & `firewalld`** auto-detection, and connects safely to AI assistants via a **4-Tier Local Agent Permission Model & Zero-Port Stdio MCP Server**.
 
 > [!NOTE]
-> **What's New in v1.2.1:** 3-level deep secondary-drive app discovery (with dual-boot Windows NTFS & shared `AI_Models` vault pruning), **Ollama** local LLM updater, **Git AI Repo** updater (SwarmUI, ComfyUI, A1111 with `--rebase --autostash`), safe root-strip tarball extraction, upfront **Polkit (`pkexec`)** GUI startup auth, **click-to-sort columns (`▲`/`▼`)**, and **draggable resize panes** across all tabs! Read the full backstory in [`docs/ARCHITECTURE_AND_STORY.md`](docs/ARCHITECTURE_AND_STORY.md).
+> **What's New in v1.3.0:** Full Terminal/GUI on-disk sync parity (arch-filtered AppImages, `.version_*` / `product.json` / `.anythingllm_etag` markers, Antigravity backups), **`fwupd` / LVFS firmware updates**, **Built-In AI Model Weight Security Auditor** (GGUF/Safetensors/Pickle + `--audit-models`), **AppImage `zsync` delta updates**, **1-Click System Cleanup** (`--cleanup`), **GPU VRAM Guard** for Ollama, and **MCP JSONL Audit Logging**! Read the full backstory in [`docs/ARCHITECTURE_AND_STORY.md`](docs/ARCHITECTURE_AND_STORY.md).
 
 ---
 

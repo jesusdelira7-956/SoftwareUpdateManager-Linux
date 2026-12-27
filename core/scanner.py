@@ -15,6 +15,7 @@ from core.package_engine import (
     apply_package_update,
     scan_dev_sdks,
     scan_flatpak_updates,
+    scan_fwupd_updates,
     scan_snap_updates,
     scan_system_updates,
 )
@@ -34,6 +35,7 @@ def scan_all_updates(
         "Flatpak": lambda: scan_flatpak_updates(cfg),
         "Snap": lambda: scan_snap_updates(cfg),
         "Dev SDKs": lambda: scan_dev_sdks(cfg),
+        "Firmware (fwupd)": lambda: scan_fwupd_updates(cfg),
         "Standalone & AppImages": lambda: scan_standalone_updates(cfg),
     }
 

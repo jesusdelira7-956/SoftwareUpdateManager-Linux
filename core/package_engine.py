@@ -544,6 +544,70 @@ def scan_dev_sdks(config: dict[str, Any]) -> list[UpdateItem]:
             except (OSError, subprocess.SubprocessError):
                 pass
 
+    # 7. Open WebUI Python package (if installed)
+    open_webui_bin = _find_binary("open-webui")
+    if open_webui_bin:
+        try:
+            ver_res = subprocess.run([open_webui_bin, "--version"], capture_output=True, text=True, timeout=10)
+            local_ver = _parse_semver(ver_res.stdout or ver_res.stderr)
+            remote_data = _fetch_remote_json("https://pypi.org/pypi/open-webui/json")
+            remote_ver = _parse_semver(((remote_data or {}).get("info") or {}).get("version", ""))
+            if local_ver and remote_ver and remote_ver > local_ver:
+                uv_bin = _find_binary("uv")
+                upd_cmd = [uv_bin, "tool", "upgrade", "open-webui"] if uv_bin else ["pip", "install", "-U", "open-webui"]
+                items.append(UpdateItem(
+                    id="sdk:open-webui",
+                    name="Open WebUI",
+                    source="Dev SDK",
+                    current_version=".".join(map(str, local_ver)),
+                    available_version=".".join(map(str, remote_ver)),
+                    trust_status="TRUSTED",
+                    trust_reasons=[],
+                    needs_root=False,
+                    metadata={"cmd": upd_cmd},
+                ))
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    return items
+
+
+def scan_fwupd_updates(config: dict[str, Any]) -> list[UpdateItem]:
+    """Scan fwupd / LVFS for pending hardware & UEFI firmware updates."""
+    if not config.get("enable_fwupd", True) or not shutil.which("fwupdmgr"):
+        return []
+    items: list[UpdateItem] = []
+    try:
+        res = subprocess.run(
+            ["fwupdmgr", "get-updates", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=25,
+            env={**os.environ, "LANG": "C"},
+        )
+        if res.returncode != 0 or not res.stdout.strip():
+            return items
+        data = json.loads(res.stdout)
+        for dev in data.get("Devices", []):
+            dev_name = dev.get("Name", "Firmware Device")
+            curr_ver = dev.get("Version", "installed")
+            releases = dev.get("Releases", [])
+            if not releases:
+                continue
+            latest_ver = releases[0].get("Version", "latest")
+            items.append(UpdateItem(
+                id=f"fwupd:{dev.get('DeviceId', dev_name)}",
+                name=dev_name,
+                source="Firmware (fwupd)",
+                current_version=curr_ver,
+                available_version=latest_ver,
+                trust_status="TRUSTED",
+                trust_reasons=[],
+                needs_root=True,
+                metadata={"device_id": dev.get("DeviceId", "")},
+            ))
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+        pass
     return items
 
 
@@ -651,7 +715,73 @@ def apply_package_update(
             stream_cb=stream_cb,
         )
         if rc == 0 and shutil.which("systemctl"):
-            run_command(["systemctl", "restart", "ollama"], privileged=True, mode=mode, timeout=30)
+            # GPU VRAM Conflict Guard: skip restart if another heavy LLM server is active
+            lemond_active = subprocess.run(
+                ["systemctl", "is-active", "--quiet", "lemond.service"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            ).returncode == 0
+            other_llm = bool(shutil.which("pgrep") and subprocess.run(
+                ["pgrep", "-f", "vllm|llama-server"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            ).returncode == 0)
+            if lemond_active or other_llm:
+                if stream_cb:
+                    stream_cb("  GPU VRAM Guard: another local LLM server is active — skipping Ollama restart.")
+            else:
+                run_command(["systemctl", "restart", "ollama"], privileged=True, mode=mode, timeout=30)
+        return rc == 0, out
+
+    if item.source == "Firmware (fwupd)":
+        rc, out = run_command(
+            ["fwupdmgr", "update", "-y"],
+            privileged=True,
+            mode=mode,
+            timeout=600,
+            stream_cb=stream_cb,
+        )
         return rc == 0, out
 
     return False, f"Unsupported package source: {item.source}"
+
+
+def run_system_cleanup(
+    mode: str = "cli",
+    stream_cb: Callable[[str], None] | None = None,
+) -> tuple[bool, str]:
+    """Prune unused Flatpak runtimes, disabled Snaps, package caches, uv cache, and old journal logs."""
+    steps_done: list[str] = []
+    if shutil.which("flatpak"):
+        run_command(["flatpak", "uninstall", "--unused", "-y"], privileged=False, mode=mode, timeout=180, stream_cb=stream_cb)
+        steps_done.append("Flatpak unused runtimes")
+
+    if shutil.which("snap"):
+        rc_s, out_s = run_command(["snap", "list", "--all"], privileged=False, mode=mode, timeout=30)
+        if rc_s == 0:
+            for line in out_s.splitlines()[1:]:
+                cols = line.split()
+                if len(cols) >= 6 and "disabled" in cols:
+                    run_command(["snap", "remove", cols[0], f"--revision={cols[2]}"], privileged=True, mode=mode, timeout=120, stream_cb=stream_cb)
+            steps_done.append("Snap disabled revisions")
+
+    pm = detect_system_package_manager()
+    if pm == "apt":
+        ok, _ = wait_for_apt_locks(timeout_seconds=30, log_cb=stream_cb)
+        if ok:
+            run_command(["apt", "autoremove", "-y"], privileged=True, mode=mode, timeout=180, stream_cb=stream_cb)
+            run_command(["apt", "clean"], privileged=True, mode=mode, timeout=60, stream_cb=stream_cb)
+            steps_done.append("APT autoremove/clean")
+    elif pm == "dnf":
+        dnf_bin = shutil.which("dnf5") or "dnf"
+        run_command([dnf_bin, "autoremove", "-y"], privileged=True, mode=mode, timeout=180, stream_cb=stream_cb)
+        steps_done.append("DNF autoremove")
+
+    uv_bin = _find_binary("uv")
+    if uv_bin:
+        run_command([uv_bin, "cache", "prune"], privileged=False, mode=mode, timeout=60, stream_cb=stream_cb)
+        steps_done.append("uv cache")
+
+    if shutil.which("journalctl"):
+        run_command(["journalctl", "--vacuum-size=200M"], privileged=True, mode=mode, timeout=60, stream_cb=stream_cb)
+        steps_done.append("journalctl (200M)")
+
+    return True, f"System cleanup completed: {', '.join(steps_done) or 'nothing to prune'}."

@@ -166,15 +166,65 @@ def _iter_candidate_dirs(search_dirs: list[Path], max_depth: int = 3) -> list[Pa
     return results
 
 
+def _asset_matches_arch(url_or_name: str) -> bool:
+    """Ensure release asset matches host CPU architecture (x86_64 vs aarch64/arm64)."""
+    name = url_or_name.lower()
+    mach = platform.machine().lower()
+    if mach in ("x86_64", "amd64"):
+        return not any(tok in name for tok in ("arm64", "aarch64", "armv7", "armv8", "i386", "i686"))
+    if mach in ("aarch64", "arm64"):
+        return any(tok in name for tok in ("arm64", "aarch64"))
+    return True
+
+
+def _read_on_disk_marker(install_dir: Path, filenames: list[str], check_parent: bool = True) -> str:
+    """Read the first non-empty version/etag marker from install_dir (or its parent)."""
+    dirs = [install_dir, install_dir.parent] if check_parent else [install_dir]
+    for d in dirs:
+        for fname in filenames:
+            if not fname:
+                continue
+            p = d / fname
+            if p.is_file():
+                try:
+                    val = p.read_text(encoding="utf-8", errors="ignore").strip()
+                    if val:
+                        return val
+                except OSError:
+                    pass
+    return ""
+
+
+def _write_on_disk_marker(install_dir: Path, filenames: list[str], value: str) -> None:
+    """Write version/etag marker to install_dir (and update parent marker if it already exists)."""
+    if not filenames or not value:
+        return
+    primary = install_dir / filenames[0]
+    try:
+        primary.write_text(value + "\n", encoding="utf-8")
+    except OSError:
+        pass
+    for fname in filenames:
+        parent_p = install_dir.parent / fname
+        if parent_p.is_file():
+            try:
+                parent_p.write_text(value + "\n", encoding="utf-8")
+            except OSError:
+                pass
+
+
 def _find_installed_app_dir(provider: dict[str, Any], candidate_dirs: list[Path]) -> Path | None:
     """Locate an existing installation directory for a standalone provider."""
     pattern = provider.get("filename_pattern", "")
-    binary_check = provider.get("binary_check", "")
+    binary_checks = list(provider.get("binary_checks") or [])
+    if provider.get("binary_check"):
+        binary_checks.append(provider["binary_check"])
 
     for folder in candidate_dirs:
         try:
-            if binary_check and (folder / binary_check).is_file():
-                return folder
+            for bcheck in binary_checks:
+                if (folder / bcheck).is_file():
+                    return folder
             if pattern and any(folder.glob(pattern)):
                 return folder
         except OSError:
@@ -388,15 +438,19 @@ def scan_standalone_updates(config: dict[str, Any]) -> list[UpdateItem]:
                 continue
             tag = rel.get("tag_name", "")
             asset_url = ""
+            zsync_url = ""
             for asset in rel.get("assets", []):
                 dl = asset.get("browser_download_url", "")
-                if dl.endswith(".AppImage"):
+                if dl.endswith(".AppImage") and _asset_matches_arch(dl) and not asset_url:
                     asset_url = dl
-                    break
+                elif dl.endswith(".AppImage.zsync") and _asset_matches_arch(dl) and not zsync_url:
+                    zsync_url = dl
             if not tag or not asset_url:
                 continue
-            cached_tag = cache.get(pid, {}).get("tag", "")
-            if cached_tag == tag or _on_disk_matches_tag(install_dir, tag, provider.get("filename_pattern", "")):
+            v_files = [provider.get("version_file", "")]
+            disk_ver = _read_on_disk_marker(install_dir, v_files, check_parent=False)
+            cached_tag = disk_ver or cache.get(pid, {}).get("tag", "")
+            if cached_tag.lstrip("v") == tag.lstrip("v") or _on_disk_matches_tag(install_dir, tag, provider.get("filename_pattern", "")):
                 continue
             items.append(UpdateItem(
                 id=f"appimage:{pid}",
@@ -411,6 +465,7 @@ def scan_standalone_updates(config: dict[str, Any]) -> list[UpdateItem]:
                     "provider": provider,
                     "install_dir": str(install_dir),
                     "download_url": asset_url,
+                    "zsync_url": zsync_url,
                     "version_token": tag,
                 },
             ))
@@ -429,13 +484,15 @@ def scan_standalone_updates(config: dict[str, Any]) -> list[UpdateItem]:
             asset_url = ""
             for asset in rel.get("assets", []):
                 dl = asset.get("browser_download_url", "")
-                if re.search(regex, dl, re.IGNORECASE):
+                if re.search(regex, dl, re.IGNORECASE) and _asset_matches_arch(dl):
                     asset_url = dl
                     break
             if not tag or not asset_url:
                 continue
+            clean_tag = tag.lstrip("v")
+            dir_match = clean_tag and (clean_tag in install_dir.name or clean_tag in install_dir.parent.name)
             cached_tag = cache.get(pid, {}).get("tag", "")
-            if cached_tag == tag or _on_disk_matches_tag(install_dir, tag):
+            if dir_match or cached_tag.lstrip("v") == clean_tag or _on_disk_matches_tag(install_dir, tag):
                 continue
             items.append(UpdateItem(
                 id=f"standalone:{pid}",
@@ -468,15 +525,20 @@ def scan_standalone_updates(config: dict[str, Any]) -> list[UpdateItem]:
             exec_id = str(latest.get("execution_id") or latest.get("executionId") or "").strip()
             if not remote_ver or not exec_id:
                 continue
-            # Check local version file or cache
-            local_ver = cache.get(pid, {}).get("tag", "")
-            vfile = install_dir / provider.get("version_file", ".version")
-            if vfile.is_file():
+            v_files = list(provider.get("version_files") or [])
+            if provider.get("version_file"):
+                v_files.append(provider["version_file"])
+            local_ver = _read_on_disk_marker(install_dir, v_files, check_parent=True)
+            prod_rel = provider.get("product_json", "")
+            if not local_ver and prod_rel and (install_dir / prod_rel).is_file():
                 try:
-                    local_ver = vfile.read_text(encoding="utf-8", errors="ignore").strip() or local_ver
-                except OSError:
+                    pdata = json.loads((install_dir / prod_rel).read_text(encoding="utf-8", errors="ignore"))
+                    local_ver = str(pdata.get("ideVersion") or pdata.get("version") or "").strip()
+                except (OSError, json.JSONDecodeError):
                     pass
-            if local_ver == remote_ver:
+            if not local_ver:
+                local_ver = cache.get(pid, {}).get("tag", "")
+            if local_ver.lstrip("v") == remote_ver.lstrip("v"):
                 continue
             dl_url = provider["url_template"].format(version=remote_ver, execution_id=exec_id)
             items.append(UpdateItem(
@@ -525,7 +587,10 @@ def scan_standalone_updates(config: dict[str, Any]) -> list[UpdateItem]:
             etag = headers.get("etag", "")
             if not etag:
                 continue
-            if cache.get(pid, {}).get("etag") == etag:
+            etag_file = provider.get("etag_file", "")
+            disk_etag = _read_on_disk_marker(install_dir, [etag_file], check_parent=False) if etag_file else ""
+            cached_etag = disk_etag or cache.get(pid, {}).get("etag", "")
+            if cached_etag.strip('"') == etag.strip('"'):
                 continue  # Smart cache hit
             items.append(UpdateItem(
                 id=f"appimage:{pid}",
@@ -547,7 +612,10 @@ def scan_standalone_updates(config: dict[str, Any]) -> list[UpdateItem]:
         elif strategy == "http_redirect_tar":
             redir_url, _ = _http_head_headers(provider["url"], follow_redirects=False)
             tarball = Path(redir_url.split("?")[0]).name
-            if not tarball or cache.get(pid, {}).get("tarball") == tarball:
+            v_file = provider.get("version_file", "")
+            disk_tar = _read_on_disk_marker(install_dir, [v_file], check_parent=False) if v_file else ""
+            cached_tar = disk_tar or cache.get(pid, {}).get("tarball", "")
+            if not tarball or cached_tar == tarball:
                 continue
             items.append(UpdateItem(
                 id=f"standalone:{pid}",
@@ -661,7 +729,23 @@ def apply_standalone_update(
     if strategy in ("github_release", "http_redirect", "http_etag"):
         filename = Path(url.split("?")[0]).name or provider.get("target_symlink", f"{pid}.AppImage")
         dest = install_dir / filename
-        if not _download_file(url, dest, stream_cb=stream_cb):
+        zsync_url = item.metadata.get("zsync_url", "")
+        zsync_bin = shutil.which("zsync2") or shutil.which("zsync")
+        downloaded_via_zsync = False
+        if strategy == "github_release" and zsync_url and zsync_bin:
+            seeds = list(install_dir.glob(provider.get("filename_pattern", "*.AppImage")))
+            if seeds:
+                if stream_cb:
+                    stream_cb(f"  Attempting binary delta update via {Path(zsync_bin).name}...")
+                rc_z, _ = run_command(
+                    [zsync_bin, "-i", str(seeds[0]), "-o", str(dest), zsync_url],
+                    privileged=False,
+                    mode=mode,
+                    timeout=300,
+                    stream_cb=stream_cb,
+                )
+                downloaded_via_zsync = rc_z == 0 and dest.is_file()
+        if not downloaded_via_zsync and not _download_file(url, dest, stream_cb=stream_cb):
             return False, f"Failed to download {provider['name']}."
         dest.chmod(dest.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
         sha = compute_sha256(dest)
@@ -682,6 +766,10 @@ def apply_standalone_update(
             "sha256": sha,
         }
         save_version_cache(cache)
+        if strategy == "github_release" and provider.get("version_file"):
+            _write_on_disk_marker(install_dir, [provider["version_file"]], token)
+        elif strategy == "http_etag" and provider.get("etag_file"):
+            _write_on_disk_marker(install_dir, [provider["etag_file"]], token)
         return True, f"{provider['name']} updated cleanly in {install_dir}."
 
     if strategy == "git_pull":
@@ -726,13 +814,27 @@ def apply_standalone_update(
         if stream_cb:
             stream_cb(f"  Verified SHA-256: {sha[:16]}...")
         try:
+            # Create timestamped safety backup before replacing Antigravity directory
+            if any(install_dir.iterdir()):
+                from datetime import datetime
+                backup_dir = install_dir.parent / "Backups"
+                backup_dir.mkdir(parents=True, exist_ok=True)
+                ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+                bkp_file = backup_dir / f"{pid}_backup_{ts}.tar.gz"
+                if stream_cb:
+                    stream_cb(f"  Creating safety backup: {bkp_file.name}...")
+                with tarfile.open(bkp_file, "w:gz") as btf:
+                    btf.add(install_dir, arcname=install_dir.name)
+                old_bkps = sorted(backup_dir.glob(f"{pid}_backup_*.tar.gz"))
+                for stale in old_bkps[:-2]:
+                    stale.unlink(missing_ok=True)
+
             _safe_extract_tar_strip_root(tar_path, install_dir)
             tar_path.unlink(missing_ok=True)
-            vfile = install_dir / provider.get("version_file", ".version")
-            try:
-                vfile.write_text(token + "\n", encoding="utf-8")
-            except OSError:
-                pass
+            v_files = list(provider.get("version_files") or [])
+            if provider.get("version_file"):
+                v_files.append(provider["version_file"])
+            _write_on_disk_marker(install_dir, v_files or [".version"], token)
             cache[pid] = {"tag": token, "sha256": sha}
             save_version_cache(cache)
             return True, f"{provider['name']} updated cleanly to v{token} in {install_dir}."
@@ -747,6 +849,8 @@ def apply_standalone_update(
         try:
             _safe_extract_tar_strip_root(tar_path, install_dir)
             tar_path.unlink(missing_ok=True)
+            if provider.get("version_file"):
+                _write_on_disk_marker(install_dir, [provider["version_file"]], token)
             cache[pid] = {"tarball": token}
             save_version_cache(cache)
             return True, f"{provider['name']} extracted cleanly to {install_dir}."

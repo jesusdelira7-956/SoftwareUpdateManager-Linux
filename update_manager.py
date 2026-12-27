@@ -18,7 +18,9 @@ Dual-Mode Architecture (Option 2):
 from __future__ import annotations
 
 import argparse
+import os
 import sys
+from pathlib import Path
 
 from core.config_manager import APP_VERSION, load_config
 from core.privilege_helper import (
@@ -71,7 +73,24 @@ def _prompt_mode_choice() -> int:
     return _try_launch_gui()
 
 
+def _normalize_user_path() -> None:
+    """Prepend user-level CLI runtime dirs to PATH for non-login desktop launches."""
+    home = Path.home()
+    extra = [
+        str(home / ".local" / "bin"),
+        str(home / ".bun" / "bin"),
+        str(home / ".cargo" / "bin"),
+        str(home / ".local" / "share" / "pnpm"),
+    ]
+    current = os.environ.get("PATH", "")
+    parts = [p for p in current.split(os.pathsep) if p]
+    prepend = [p for p in extra if p not in parts and Path(p).is_dir()]
+    if prepend:
+        os.environ["PATH"] = os.pathsep.join(prepend + parts)
+
+
 def main(argv: list[str] | None = None) -> int:
+    _normalize_user_path()
     parser = argparse.ArgumentParser(
         prog="software-update-manager",
         description="Linux / Zorin Software Update Manager & Intrusion Shield (Dual-Mode CLI + GUI)",
@@ -84,9 +103,11 @@ def main(argv: list[str] | None = None) -> int:
     mode_group.add_argument("--check", action="store_true", help="Headless update check (exit 100 if updates exist)")
     mode_group.add_argument("--upgrade-all", action="store_true", help="Sequentially install all trusted updates")
     mode_group.add_argument("--audit-network", action="store_true", help="Audit listening TCP ports for LAN exposure")
+    mode_group.add_argument("--audit-models", action="store_true", help="Audit downloaded AI models (GGUF/Safetensors/Pickle)")
     mode_group.add_argument("--specs", action="store_true", help="Display hardware and storage specifications")
     mode_group.add_argument("--configure", action="store_true", help="Run Secondary Drive & Storage Setup Wizard")
     mode_group.add_argument("--snapshot", action="store_true", help="Create pre-update Timeshift/Snapper snapshot")
+    mode_group.add_argument("--cleanup", action="store_true", help="Prune unused runtimes, package caches, and old logs")
     mode_group.add_argument("--mcp", action="store_true", help="Start Zero-Port Stdio MCP Server")
 
     parser.add_argument("--yes", "-y", action="store_true", help="Non-interactive confirmation for --upgrade-all")
@@ -111,6 +132,22 @@ def main(argv: list[str] | None = None) -> int:
         print_network_audit()
         return 0
 
+    if args.audit_models:
+        from core.model_auditor import audit_local_models
+        res = audit_local_models()
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            c = res["counts"]
+            print(f"\nAI Model Security Audit — GGUF: {c['gguf']} | Safetensors: {c['safetensors']} | Pickle: {c['pickle']} | Configs: {c['configs']}")
+            print(f"Sigstore model-signing CLI: {'installed' if res['sigstore_model_signing_installed'] else 'not installed'}")
+            if not res["findings"]:
+                print("  [PASS] Zero model security issues detected.\n")
+            else:
+                for f in res["findings"]:
+                    print(f"  [{f['severity']}] ({f['category']}) {f['target']} -> {f['detail']}")
+        return 2 if any(f["severity"] == "CRITICAL" for f in res["findings"]) else 0
+
     if args.specs:
         print_system_specs(as_json=args.json)
         return 0
@@ -123,6 +160,14 @@ def main(argv: list[str] | None = None) -> int:
         if not authenticate_sudo_upfront(require_admin=True):
             return 1
         ok, msg = create_pre_update_snapshot(mode="cli", stream_cb=print)
+        print(msg)
+        return 0 if ok else 1
+
+    if args.cleanup:
+        if not authenticate_sudo_upfront(require_admin=True):
+            return 1
+        from core.package_engine import run_system_cleanup
+        ok, msg = run_system_cleanup(mode="cli", stream_cb=print)
         print(msg)
         return 0 if ok else 1
 
